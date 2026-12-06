@@ -236,3 +236,168 @@ jobs:
           done
           echo "::error::Cloud CDN invalidation failed after 3 attempts"
           exit 1
+
+  # Azure copy of the same release (LIN-5772). cdn.linkrunner.io moves from GCP Cloud CDN to Azure
+  # Front Door (ops terraform-azure/prod/front-door, origin container lr-prod-cdn-linkrunner-io in
+  # the storage account lrprodpublic). Until the DNS switch both clouds get every release; after
+  # the GCS bucket is retired, the deploy job above is removed.
+  #
+  # Signs in with GitHub OIDC as mi-gha-web-sdk-cdn (ops terraform-azure/prod/github-cdn-deploy),
+  # federated on the environment `azure-cdn`. Its only roles: write this one container, purge the
+  # lr-public endpoint. GitHub-hosted runner on purpose: this repo is public, so never a
+  # self-hosted one. Skipped until the repo variable AZURE_CDN_CLIENT_ID is set.
+  deploy-azure:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.AZURE_CDN_CLIENT_ID != ''
+    needs: build
+    runs-on: ubuntu-latest
+    environment: azure-cdn
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: web-sdk-cdn-azure-production
+      cancel-in-progress: false
+    env:
+      AZ_ACCOUNT: lrprodpublic
+      AZ_CONTAINER: lr-prod-cdn-linkrunner-io
+      AFD_RESOURCE_GROUP: rg-lr-prod-frontdoor
+      AFD_PROFILE: afd-lr-prod
+      AFD_ENDPOINT: lr-public
+    steps:
+      - name: Download verified deployment artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: web-sdk-cdn-${{ github.sha }}
+          path: dist
+
+      - name: Verify downloaded artifacts
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(cat dist/version.txt)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          VERSION="$version" node <<'NODE'
+          const fs = require('fs');
+          const version = process.env.VERSION;
+          for (const file of ['dist/lr.js', 'dist/lr.min.js']) {
+            const contents = fs.readFileSync(file, 'utf8');
+            const match = contents.match(/_version\s*=\s*["']([^"']+)["']/);
+            if (!match || match[1] !== version) throw new Error(`${file} does not contain SDK ${version}`);
+          }
+          NODE
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Sign in to Azure
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CDN_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Upload immutable versioned artifacts
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          blob() { az storage blob "$@" --auth-mode login --account-name "$AZ_ACCOUNT" --container-name "$AZ_CONTAINER"; }
+          upload_immutable() {
+            local source="$1" name="$2"
+            local expected etag
+            expected="$(sha256sum "$source" | cut -d' ' -f1)"
+            if etag="$(blob show --name "$name" --query properties.etag -o tsv 2>/dev/null)" && [[ -n "$etag" ]]; then
+              blob download --name "$name" --file /tmp/existing-sdk --overwrite -o none
+              test "$(sha256sum /tmp/existing-sdk | cut -d' ' -f1)" = "$expected" || {
+                echo "Refusing to overwrite immutable artifact $name" >&2
+                exit 1
+              }
+              blob update --name "$name" \
+                --content-type "application/javascript" \
+                --content-cache-control "public,max-age=31536000,immutable" \
+                --if-match "$etag" -o none
+              echo "$name already contains the expected artifact; metadata verified"
+            else
+              blob upload --name "$name" --file "$source" \
+                --content-type "application/javascript" \
+                --content-cache-control "public,max-age=31536000,immutable" \
+                --if-none-match "*" -o none
+            fi
+            blob download --name "$name" --file /tmp/check-sdk --overwrite -o none
+            test "$(sha256sum /tmp/check-sdk | cut -d' ' -f1)" = "$expected"
+          }
+
+          upload_immutable dist/lr.js "web/v${VERSION}/lr.js"
+          upload_immutable dist/lr.min.js "web/v${VERSION}/lr.min.js"
+
+      - name: Advance hosted v1 aliases
+        run: |
+          # -E: the uploads run inside functions, and without errtrace a failure there exits
+          # before the ERR trap (the rollback) runs.
+          set -Eeuo pipefail
+          blob() { az storage blob "$@" --auth-mode login --account-name "$AZ_ACCOUNT" --container-name "$AZ_CONTAINER"; }
+
+          # Each alias is replaced only if nobody changed it since we read it (If-Match on its ETag),
+          # and both go back to the previous bytes if anything fails half way.
+          lr_etag="$(blob show --name web/v1/lr.js --query properties.etag -o tsv)"
+          min_etag="$(blob show --name web/v1/lr.min.js --query properties.etag -o tsv)"
+          blob download --name web/v1/lr.js --file /tmp/lr.js.previous --overwrite -o none
+          blob download --name web/v1/lr.min.js --file /tmp/lr.min.js.previous --overwrite -o none
+
+          put_alias() { # source name if-match-etag
+            blob upload --name "$2" --file "$1" --overwrite \
+              --content-type "application/javascript" \
+              --content-cache-control "public,max-age=0,must-revalidate" \
+              --if-match "$3" -o none
+          }
+          rollback_aliases() {
+            local status=$?
+            trap - ERR
+            local failed=false
+            for pair in "lr.js:$lr_updated" "lr.min.js:$min_updated"; do
+              local file="${pair%%:*}" updated="${pair#*:}"
+              [[ "$updated" == true ]] || continue
+              local etag
+              if ! etag="$(blob show --name "web/v1/$file" --query properties.etag -o tsv)" ||
+                ! put_alias "/tmp/$file.previous" "web/v1/$file" "$etag"; then
+                failed=true
+              fi
+            done
+            [[ "$failed" == true ]] && echo "::error::Azure v1 alias rollback was incomplete; inspect both blobs before retrying"
+            exit "$status"
+          }
+          lr_updated=false
+          min_updated=false
+          trap rollback_aliases ERR
+
+          put_alias dist/lr.js web/v1/lr.js "$lr_etag"
+          lr_updated=true
+          put_alias dist/lr.min.js web/v1/lr.min.js "$min_etag"
+          min_updated=true
+
+          blob download --name web/v1/lr.js --file /tmp/lr.js.now --overwrite -o none
+          blob download --name web/v1/lr.min.js --file /tmp/lr.min.js.now --overwrite -o none
+          test "$(sha256sum dist/lr.js | cut -d' ' -f1)" = "$(sha256sum /tmp/lr.js.now | cut -d' ' -f1)"
+          test "$(sha256sum dist/lr.min.js | cut -d' ' -f1)" = "$(sha256sum /tmp/lr.min.js.now | cut -d' ' -f1)"
+          trap - ERR
+
+      - name: Purge hosted v1 from Front Door
+        run: |
+          set -euo pipefail
+          # The aliases are served with max-age=0, so Front Door revalidates them anyway; the purge
+          # drops any compressed copy it still holds. It takes effect within about 10 minutes.
+          for attempt in 1 2 3; do
+            if az afd endpoint purge \
+              --resource-group "$AFD_RESOURCE_GROUP" \
+              --profile-name "$AFD_PROFILE" \
+              --endpoint-name "$AFD_ENDPOINT" \
+              --domains cdn.linkrunner.io \
+              --content-paths "/web/v1/*" \
+              --no-wait; then
+              exit 0
+            fi
+            if [[ "$attempt" -lt 3 ]]; then
+              sleep "$((attempt * 10))"
+            fi
+          done
+          echo "::error::Front Door purge failed after 3 attempts"
+          exit 1
