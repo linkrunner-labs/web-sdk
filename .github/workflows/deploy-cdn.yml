@@ -243,12 +243,13 @@ jobs:
   # the GCS bucket is retired, the deploy job above is removed.
   #
   # Signs in with GitHub OIDC as mi-gha-web-sdk-cdn (ops terraform-azure/prod/github-cdn-deploy),
-  # federated on the environment `azure-cdn`. Its only roles: write this one container, purge the
-  # lr-public endpoint. GitHub-hosted runner on purpose: this repo is public, so never a
-  # self-hosted one. Skipped until the repo variable AZURE_CDN_CLIENT_ID is set.
+  # federated on the environment `azure-cdn` (deployment branches: main only). Its only roles: write
+  # this one container, purge the lr-public endpoint. GitHub-hosted runner on purpose: this repo is
+  # public, so never a self-hosted one. Skipped until the repo variable AZURE_CDN_CLIENT_ID is set.
+  # Runs after the GCS job, so a release the GCS job rolled back never reaches Azure alone.
   deploy-azure:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.AZURE_CDN_CLIENT_ID != ''
-    needs: build
+    needs: [build, deploy]
     runs-on: ubuntu-latest
     environment: azure-cdn
     permissions:
@@ -258,6 +259,9 @@ jobs:
       group: web-sdk-cdn-azure-production
       cancel-in-progress: false
     env:
+      # Not secrets: Linkrunner's Azure tenant and the lr-prod subscription.
+      AZURE_TENANT_ID: 6b89a3e6-86e0-4f60-8b85-c510f955eb6b
+      AZURE_SUBSCRIPTION_ID: 7221ced8-bd0d-4071-b6e3-18008a7ba1d5
       AZ_ACCOUNT: lrprodpublic
       AZ_CONTAINER: lr-prod-cdn-linkrunner-io
       AFD_RESOURCE_GROUP: rg-lr-prod-frontdoor
@@ -292,8 +296,8 @@ jobs:
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ vars.AZURE_CDN_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          tenant-id: ${{ env.AZURE_TENANT_ID }}
+          subscription-id: ${{ env.AZURE_SUBSCRIPTION_ID }}
 
       - name: Upload immutable versioned artifacts
         env:
