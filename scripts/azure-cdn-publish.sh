@@ -21,6 +21,8 @@
 #   AZ_CONTAINER                     container (lr-prod-cdn-linkrunner-io)
 #   AZ_ACCOUNT                       storage account (lrprodpublic), signed in with az login (Entra)
 #   AZURE_STORAGE_CONNECTION_STRING  used instead of Entra when set (tests against Azurite)
+#   AZ_CDN_TEST_READ_HOOK            tests only: run as `$AZ_CDN_TEST_READ_HOOK <blob>` before each
+#                                    read; a non-zero exit counts as a storage error on that read
 #   AZ_CDN_TEST_HOOK                 tests only: run as `$AZ_CDN_TEST_HOOK before_write <blob>`
 #                                    before each write; a non-zero exit counts as a failed write
 set -Eeuo pipefail
@@ -57,7 +59,21 @@ CACHE_IMMUTABLE="public,max-age=31536000,immutable"
 CACHE_ALIAS="public,max-age=0,must-revalidate"
 
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+# alias mode: any exit before both aliases are verified (including die on an unexpected storage
+# error) first rolls back our own writes, so lr.js and lr.min.js are never left on different
+# versions by this run. The rollback runs in a subshell so a die inside it cannot skip the cleanup.
+ALIAS_STATE=idle # idle | writing | complete | rolled-back
+on_exit() {
+  local rc=$?
+  if [[ "$ALIAS_STATE" == writing ]]; then
+    echo "::error::alias publish stopped early (exit $rc); rolling back our writes" >&2
+    (rollback_aliases) || true
+    rc=1
+  fi
+  rm -rf "$WORK"
+  exit "$rc"
+}
+trap on_exit EXIT
 ERR="$WORK/stderr"
 
 blob() {
@@ -91,6 +107,9 @@ run_hook() {
 # Returns 0 found, 1 not found, 2 changed while reading (read again). Any other error exits.
 read_blob() {
   local name="$1" out="$2"
+  if [[ -n "${AZ_CDN_TEST_READ_HOOK:-}" ]] && ! "$AZ_CDN_TEST_READ_HOOK" "$name"; then
+    die "could not read $name (test hook)"
+  fi
   if READ_ETAG="$(blob show --name "$name" --query properties.etag -o tsv 2>"$ERR")"; then
     [[ -n "$READ_ETAG" ]] || die "no ETag for $name"
     if blob download --name "$name" --file "$out" --if-match "$READ_ETAG" --overwrite --no-progress -o none 2>"$ERR"; then
@@ -274,9 +293,12 @@ rollback_aliases() {
 }
 
 publish_alias() {
+  ALIAS_STATE=writing
   if advance_alias lr.js && advance_alias lr.min.js && verify_alias lr.js && verify_alias lr.min.js; then
+    ALIAS_STATE=complete
     return 0
   fi
+  ALIAS_STATE=rolled-back
   rollback_aliases
   exit 1
 }

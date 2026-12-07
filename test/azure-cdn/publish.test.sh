@@ -76,7 +76,7 @@ check() { # description, command...
 run_test() {
   local name="$1"
   new_container
-  unset AZ_CDN_TEST_HOOK
+  unset AZ_CDN_TEST_HOOK AZ_CDN_TEST_READ_HOOK
   rm -f "$TMP/out" "$TMP/hook" "$TMP/hook-fired"
   local rc
   # A plain statement, not part of if/||: set -e must stay active inside the test.
@@ -204,6 +204,26 @@ EOF
   check "rollback logged" grep -q 'rolled back web/v1/lr.js' "$TMP/out"
 }
 
+# lr.js is advanced, then reading lr.min.js hits an unexpected storage error (the script dies).
+# The EXIT trap must still roll lr.js back, so the pair is never split by this run.
+test_rollback_on_unexpected_read_error() {
+  seed_aliases 1.0.0
+  az_blob download --name web/v1/lr.js --file "$TMP/lr.js.seed" --overwrite --no-progress -o none
+  # shellcheck disable=SC2016 # $1 is for the hook script, not this shell
+  printf '#!/usr/bin/env bash\n[[ "$1" != web/v1/lr.min.js ]]\n' > "$TMP/hook"
+  chmod +x "$TMP/hook"
+  export AZ_CDN_TEST_READ_HOOK="$TMP/hook"
+  make_dist "$TMP/d101" 1.0.1
+  if publish alias 1.0.1 "$TMP/d101"; then
+    echo "    expected a failure" >&2
+    return 1
+  fi
+  check "lr.js back to the previous bytes" cmp -s <(alias_body lr.js) "$TMP/lr.js.seed"
+  check "lr.min.js still 1.0.0" test "$(alias_version lr.min.js)" = 1.0.0
+  check "early stop logged" grep -q 'stopped early' "$TMP/out"
+  check "rollback logged" grep -q 'rolled back web/v1/lr.js' "$TMP/out"
+}
+
 # After we advance lr.js, another run writes 2.0.0 to it, then our lr.min.js write fails. The
 # rollback must not put 1.0.0 back over 2.0.0.
 test_rollback_keeps_newer_write() {
@@ -285,6 +305,7 @@ TESTS=(
   test_unreadable_current_version_fails
   test_concurrent_newer_writer_kept
   test_rollback_restores_first_alias
+  test_rollback_on_unexpected_read_error
   test_rollback_keeps_newer_write
   test_rollback_deletes_new_alias
   test_versioned_write_once

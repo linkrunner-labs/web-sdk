@@ -260,9 +260,10 @@ jobs:
   # Skipped until the repo variable AZURE_CDN_CLIENT_ID is set. Runs after the GCS job, so a
   # release the GCS job rolled back never reaches Azure alone.
   #
-  # No concurrency group: GitHub cancels a *pending* run in a group when a newer one queues, even
-  # with cancel-in-progress: false, which would skip that release's web/v<version>/ upload. Runs
-  # may overlap safely instead: versioned files are write-once, and the web/v1 aliases only move
+  # No concurrency group of its own: GitHub cancels a *pending* run in a group when a newer one
+  # queues, even with cancel-in-progress: false. The GCS `deploy` job above still has one, and
+  # this job needs it, so a release whose GCS run was cancelled while pending is skipped here too
+  # (as on GCS today; the next release supersedes it). Runs that do start may overlap safely: versioned files are write-once, and the web/v1 aliases only move
   # forward (scripts/azure-cdn-publish.sh compares SDK versions and writes with If-Match, so a
   # retried older run never moves web/v1 backward and a rollback never overwrites a newer write).
   deploy-azure:
