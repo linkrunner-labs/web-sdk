@@ -9,10 +9,6 @@ on:
 permissions:
   contents: read
 
-env:
-  GCP_PROJECT_ID: lr-prod-482009
-  CDN_BUCKET: lr-prod-cdn-linkrunner-io
-
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -63,166 +59,6 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  deploy:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-    concurrency:
-      group: web-sdk-cdn-production
-      cancel-in-progress: false
-    steps:
-      - name: Download verified deployment artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: web-sdk-cdn-${{ github.sha }}
-          path: dist
-
-      - name: Verify downloaded artifacts
-        id: version
-        shell: bash
-        run: |
-          set -euo pipefail
-          version="$(cat dist/version.txt)"
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          VERSION="$version" node <<'NODE'
-          const fs = require('fs');
-          const version = process.env.VERSION;
-          for (const file of ['dist/lr.js', 'dist/lr.min.js']) {
-            const contents = fs.readFileSync(file, 'utf8');
-            const match = contents.match(/_version\s*=\s*["']([^"']+)["']/);
-            if (!match || match[1] !== version) throw new Error(`${file} does not contain SDK ${version}`);
-          }
-          NODE
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
-      - name: Authenticate to Google Cloud
-        id: auth
-        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
-        with:
-          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: web-sdk-cdn-deploy@lr-prod-482009.iam.gserviceaccount.com
-
-      - name: Set up Google Cloud CLI
-        uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
-        with:
-          project_id: ${{ env.GCP_PROJECT_ID }}
-
-      - name: Upload immutable versioned artifacts
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          upload_immutable() {
-            local source="$1" destination="$2"
-            local expected actual generation
-            expected="$(sha256sum "$source" | cut -d' ' -f1)"
-            if generation="$(gcloud storage objects describe "$destination" --format='value(generation)' 2>/dev/null)"; then
-              gcloud storage cat "${destination}#${generation}" > /tmp/existing-sdk
-              actual="$(sha256sum /tmp/existing-sdk | cut -d' ' -f1)"
-              test "$actual" = "$expected" || {
-                echo "Refusing to overwrite immutable artifact $destination" >&2
-                exit 1
-              }
-              gcloud storage objects update "$destination" \
-                --content-type="application/javascript" \
-                --cache-control="public,max-age=31536000,immutable" \
-                --if-generation-match="$generation"
-              echo "$destination already contains the expected artifact; metadata verified"
-            else
-              gcloud storage cp "$source" "$destination" \
-                --content-type="application/javascript" \
-                --cache-control="public,max-age=31536000,immutable" \
-                --if-generation-match=0
-            fi
-          }
-
-          upload_immutable dist/lr.js "gs://${CDN_BUCKET}/web/v${VERSION}/lr.js"
-          upload_immutable dist/lr.min.js "gs://${CDN_BUCKET}/web/v${VERSION}/lr.min.js"
-
-          test "$(sha256sum dist/lr.js | cut -d' ' -f1)" = "$(gcloud storage cat "gs://${CDN_BUCKET}/web/v${VERSION}/lr.js" | sha256sum | cut -d' ' -f1)"
-          test "$(sha256sum dist/lr.min.js | cut -d' ' -f1)" = "$(gcloud storage cat "gs://${CDN_BUCKET}/web/v${VERSION}/lr.min.js" | sha256sum | cut -d' ' -f1)"
-
-      - name: Atomically advance hosted v1 aliases
-        run: |
-          set -euo pipefail
-
-          lr_path="gs://${CDN_BUCKET}/web/v1/lr.js"
-          min_path="gs://${CDN_BUCKET}/web/v1/lr.min.js"
-          lr_old_generation="$(gcloud storage objects describe "$lr_path" --format='value(generation)')"
-          min_old_generation="$(gcloud storage objects describe "$min_path" --format='value(generation)')"
-          gcloud storage cat "${lr_path}#${lr_old_generation}" > /tmp/lr.js.previous
-          gcloud storage cat "${min_path}#${min_old_generation}" > /tmp/lr.min.js.previous
-
-          lr_updated=false
-          min_updated=false
-          rollback_aliases() {
-            local status=$?
-            local rollback_failed=false
-            trap - ERR
-            if [[ "$min_updated" == true ]]; then
-              local min_current_generation
-              if ! min_current_generation="$(gcloud storage objects describe "$min_path" --format='value(generation)')"; then
-                rollback_failed=true
-              elif test "$(sha256sum dist/lr.min.js | cut -d' ' -f1)" = "$(gcloud storage cat "${min_path}#${min_current_generation}" | sha256sum | cut -d' ' -f1)"; then
-                if ! gcloud storage cp /tmp/lr.min.js.previous "$min_path" \
-                  --content-type="application/javascript" \
-                  --cache-control="public,max-age=0,must-revalidate" \
-                  --if-generation-match="$min_current_generation"; then
-                  rollback_failed=true
-                elif ! test "$(sha256sum /tmp/lr.min.js.previous | cut -d' ' -f1)" = "$(gcloud storage cat "$min_path" | sha256sum | cut -d' ' -f1)"; then
-                  rollback_failed=true
-                fi
-              else
-                rollback_failed=true
-              fi
-            fi
-            if [[ "$lr_updated" == true ]]; then
-              local lr_current_generation
-              if ! lr_current_generation="$(gcloud storage objects describe "$lr_path" --format='value(generation)')"; then
-                rollback_failed=true
-              elif test "$(sha256sum dist/lr.js | cut -d' ' -f1)" = "$(gcloud storage cat "${lr_path}#${lr_current_generation}" | sha256sum | cut -d' ' -f1)"; then
-                if ! gcloud storage cp /tmp/lr.js.previous "$lr_path" \
-                  --content-type="application/javascript" \
-                  --cache-control="public,max-age=0,must-revalidate" \
-                  --if-generation-match="$lr_current_generation"; then
-                  rollback_failed=true
-                elif ! test "$(sha256sum /tmp/lr.js.previous | cut -d' ' -f1)" = "$(gcloud storage cat "$lr_path" | sha256sum | cut -d' ' -f1)"; then
-                  rollback_failed=true
-                fi
-              else
-                rollback_failed=true
-              fi
-            fi
-            if [[ "$rollback_failed" == true ]]; then
-              echo "::error::Hosted v1 alias rollback was incomplete; inspect both objects before retrying deployment"
-            fi
-            exit "$status"
-          }
-          trap rollback_aliases ERR
-
-          gcloud storage cp dist/lr.js "$lr_path" \
-            --content-type="application/javascript" \
-            --cache-control="public,max-age=0,must-revalidate" \
-            --if-generation-match="$lr_old_generation"
-          lr_updated=true
-
-          gcloud storage cp dist/lr.min.js "$min_path" \
-            --content-type="application/javascript" \
-            --cache-control="public,max-age=0,must-revalidate" \
-            --if-generation-match="$min_old_generation"
-          min_updated=true
-
-          test "$(sha256sum dist/lr.js | cut -d' ' -f1)" = "$(gcloud storage cat "$lr_path" | sha256sum | cut -d' ' -f1)"
-          test "$(sha256sum dist/lr.min.js | cut -d' ' -f1)" = "$(gcloud storage cat "$min_path" | sha256sum | cut -d' ' -f1)"
-          trap - ERR
-
-      # No Cloud CDN cache invalidation here any more: cdn.linkrunner.io is served by Azure Front Door
-      # and the GCP load balancer (cdn-linkrunner-io-url-map) is retired (LIN-5357). The aliases
-      # above use max-age=0, and deploy-azure below purges the Front Door cache.
-
   # Tests scripts/azure-cdn-publish.sh (the Azure publish below) against Azurite on every pull
   # request and push. Azurite runs through docker run, not a service container: it needs the
   # --skipApiVersionCheck flag, and service containers cannot set the command.
@@ -234,27 +70,24 @@ jobs:
       - name: Test the Azure publish script against Azurite
         run: bash test/azure-cdn/run-local.sh
 
-  # Azure copy of the same release (LIN-5772). cdn.linkrunner.io moves from GCP Cloud CDN to Azure
-  # Front Door (ops terraform-azure/prod/front-door, origin container lr-prod-cdn-linkrunner-io in
-  # the storage account lrprodpublic). Until the DNS switch both clouds get every release; after
-  # the GCS bucket is retired, the deploy job above is removed.
+  # Publishes the release to Azure Front Door (ops terraform-azure/prod/front-door, origin
+  # container lr-prod-cdn-linkrunner-io in storage account lrprodpublic). cdn.linkrunner.io is
+  # served by Azure Front Door; the legacy GCS deploy job was removed under D382 / LIN-5338.
   #
   # Signs in with GitHub OIDC as mi-gha-web-sdk-cdn (ops terraform-azure/prod/github-cdn-deploy),
   # federated on the environment `azure-cdn`, which only the main branch may deploy to. Its only
   # roles: read and write blobs in this one container (no SAS signing) and purge the lr-public
   # endpoint. GitHub-hosted runner on purpose: this repo is public, so never a self-hosted one.
-  # Skipped until the repo variable AZURE_CDN_CLIENT_ID is set. Runs after the GCS job, so a
-  # release the GCS job rolled back never reaches Azure alone.
+  # Skipped until the repo variable AZURE_CDN_CLIENT_ID is set.
   #
-  # No concurrency group of its own: GitHub cancels a *pending* run in a group when a newer one
-  # queues, even with cancel-in-progress: false. The GCS `deploy` job above still has one, and
-  # this job needs it, so a release whose GCS run was cancelled while pending is skipped here too
-  # (as on GCS today; the next release supersedes it). Runs that do start may overlap safely: versioned files are write-once, and the web/v1 aliases only move
-  # forward (scripts/azure-cdn-publish.sh compares SDK versions and writes with If-Match, so a
-  # retried older run never moves web/v1 backward and a rollback never overwrites a newer write).
+  # No concurrency group: GitHub cancels a *pending* run in a group when a newer one queues, even
+  # with cancel-in-progress: false. Overlapping runs are safe: versioned files are write-once, and
+  # the web/v1 aliases only move forward (scripts/azure-cdn-publish.sh compares SDK versions and
+  # writes with If-Match, so a retried older run never moves web/v1 backward and a rollback never
+  # overwrites a newer write).
   deploy-azure:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.AZURE_CDN_CLIENT_ID != ''
-    needs: [build, deploy, azure-publish-script-test]
+    needs: [build, azure-publish-script-test]
     runs-on: ubuntu-latest
     environment: azure-cdn
     permissions:
